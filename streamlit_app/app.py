@@ -11,6 +11,7 @@ Pages:
 """
 
 import sys
+from html import escape as html_escape
 import json
 import datetime
 import logging
@@ -375,13 +376,6 @@ def render_sidebar() -> str:
         <hr style="border-color:rgba(255,255,255,0.1);margin:10px 0 20px;">
         """, unsafe_allow_html=True)
 
-        username = st.text_input("👤 Your Name / Username",
-                                  value=st.session_state["username"],
-                                  key="username_input")
-        if username:
-            st.session_state["username"] = username
-
-        st.markdown("---")
         page = st.selectbox(
             "Navigate",
             ["🏠 Home", "📸 Analyse Meal", "📊 Daily Tracker",
@@ -396,9 +390,10 @@ def render_sidebar() -> str:
             intake = get_daily_intake(st.session_state["username"], today)
             rda_cal = _get_user_rda(get_user(st.session_state["username"]))["calories"]
             pct = int(intake["calories"] / rda_cal * 100) if rda_cal > 0 else 0
+            safe_name = html_escape(st.session_state["username"])
             st.markdown(f"""
             <div style="color:#94a3b8;font-size:0.75rem;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:6px;">
-              Today's Progress
+              👤 {safe_name} · Today's Progress
             </div>
             <div style="color:white;font-size:1.5rem;font-weight:700;">{intake['calories']:.0f}
               <span style="font-size:0.9rem;font-weight:400;color:#94a3b8;">/ {rda_cal} kcal</span>
@@ -420,14 +415,20 @@ def render_sidebar() -> str:
 # PAGE 1 — HOME
 # ══════════════════════════════════════════════════════════════════════════════
 def page_home():
+    username = st.session_state["username"]
+    greeting_html = (
+        f'<p style="margin-top:10px;font-weight:600;opacity:1;">Welcome, {html_escape(username)}! 👋</p>'
+        if username and username != "guest"
+        else ""
+    )
     st.markdown(f"""
     <div class="app-header">
       <h1>{APP_ICON} {APP_TITLE}</h1>
       <p>{APP_SUBTITLE}</p>
+      {greeting_html}
     </div>
     """, unsafe_allow_html=True)
 
-    username = st.session_state["username"]
     today    = datetime.date.today().isoformat()
     intake   = get_daily_intake(username, today)
     user     = get_user(username)
@@ -802,6 +803,12 @@ def page_my_profile():
     existing = get_user(username) or {}
 
     with st.form("profile_form"):
+        name_input = st.text_input(
+            "👤 Your Name / Username",
+            value="" if username == "guest" else username,
+            placeholder="Enter your name",
+            key="profile_username_input",
+        )
         c1, c2 = st.columns(2)
         with c1:
             weight = st.number_input("⚖️ Weight (kg)",   min_value=20.0,  max_value=300.0,
@@ -835,10 +842,15 @@ def page_my_profile():
         submitted = st.form_submit_button("💾 Save Profile", type="primary", use_container_width=True)
 
     if submitted:
-        save_user(username, weight, height, age, gender.lower(),
-                  activity.lower(), goal.lower())
-        st.success("✅ Profile saved!")
-        st.rerun()
+        clean_name = name_input.strip()
+        if not clean_name:
+            st.warning("Please enter your name before saving your profile.")
+        else:
+            st.session_state["username"] = clean_name
+            save_user(clean_name, weight, height, age, gender.lower(),
+                      activity.lower(), goal.lower())
+            st.success(f"✅ Profile saved for {clean_name}!")
+            st.rerun()
 
     # ── Show BMI + RDA after save ──────────────────────────────────────────
     if existing and existing.get("weight_kg"):
