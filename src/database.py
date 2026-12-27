@@ -6,6 +6,9 @@ Data sourced from USDA FoodData Central averages.
 """
 
 import datetime
+import hashlib
+import hmac
+import secrets
 import sqlite3
 import json
 import pandas as pd
@@ -145,6 +148,28 @@ def build_database(db_path: Path = DB_PATH) -> None:
             sugar       REAL    NOT NULL,
             sodium      REAL    NOT NULL,
             serving_g   REAL    DEFAULT 100.0
+        )
+    """)
+
+    # ── Auth accounts table ──────────────────────────────────────────────────
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS auth_users (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            username      TEXT    UNIQUE NOT NULL,
+            display_name  TEXT    NOT NULL,
+            password_hash TEXT    NOT NULL,
+            created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    # ── Persistent login sessions table (stores SHA-256 token hash only) ────
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS auth_sessions (
+            token_hash    TEXT    PRIMARY KEY,
+            username      TEXT    NOT NULL,
+            display_name  TEXT    NOT NULL,
+            expires_at    TEXT    NOT NULL,
+            created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
 
@@ -306,6 +331,35 @@ def get_meal_history(username: str, days: int = 7, db_path: Path = DB_PATH) -> p
     return df
 
 
+def get_meals_for_date(username: str, date_str: str = None, db_path: Path = DB_PATH) -> pd.DataFrame:
+    """Return all meal log entries (including id) for a user on a given local date."""
+    if date_str is None:
+        date_str = datetime.date.today().isoformat()
+    conn = sqlite3.connect(db_path)
+    df = pd.read_sql_query("""
+        SELECT id, food_name, portion_g, calories, protein, carbohydrates,
+               fat, fiber, sugar, sodium, confidence,
+               DATE(logged_at) as date, TIME(logged_at) as time
+        FROM meal_logs
+        WHERE username = ?
+          AND DATE(logged_at) = ?
+        ORDER BY logged_at DESC, id DESC
+    """, conn, params=(username, date_str))
+    conn.close()
+    return df
+
+
+def delete_meal_log(log_id: int, username: str, db_path: Path = DB_PATH) -> bool:
+    """Delete a single meal log entry owned by username."""
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute("DELETE FROM meal_logs WHERE id = ? AND username = ?", (int(log_id), username))
+    deleted = cur.rowcount > 0
+    conn.commit()
+    conn.close()
+    return deleted
+
+
 def save_user(username: str, weight_kg: float, height_m: float,
               age: int, gender: str, activity: str, goal: str,
               db_path: Path = DB_PATH) -> None:
@@ -338,6 +392,179 @@ def get_user(username: str, db_path: Path = DB_PATH) -> dict:
         return {}
     cols = ["id","username","weight_kg","height_m","age","gender","activity","goal","created_at"]
     return dict(zip(cols, row))
+
+
+def _hash_password(password: str, salt_hex: str = None) -> str:
+    """Hash a password with PBKDF2-HMAC-SHA256 and a random per-user salt."""
+    if salt_hex is None:
+        salt_hex = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), 100_000
+    ).hex()
+    return f"{salt_hex}:{digest}"
+
+
+def _verify_password(password: str, stored_hash: str) -> bool:
+    """Constant-time verification against a stored salt:hash string."""
+    try:
+        salt_hex, expected = stored_hash.split(":", 1)
+    except ValueError:
+        return False
+    candidate = _hash_password(password, salt_hex).split(":", 1)[1]
+    return hmac.compare_digest(candidate, expected)
+
+
+def register_user(username: str, password: str, display_name: str = None, db_path: Path = DB_PATH):
+    """
+    Create a new login account using an email or login ID plus an app password.
+    Returns (success: bool, message: str).
+    """
+    raw_id = (username or "").strip()
+    key = raw_id.lower()
+    shown_name = (display_name or raw_id).strip()
+    if len(key) < 2:
+        return False, "Login ID must be at least 2 characters."
+    if key == "guest":
+        return False, "Login ID 'guest' is reserved. Please choose another ID."
+    if len(shown_name) < 2:
+        return False, "Display name must be at least 2 characters."
+    if len(password or "") < 6:
+        return False, "Password must be at least 6 characters."
+
+    pw_hash = _hash_password(password)
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "INSERT INTO auth_users (username, display_name, password_hash) VALUES (?, ?, ?)",
+            (key, shown_name, pw_hash),
+        )
+        conn.commit()
+        return True, shown_name
+    except sqlite3.IntegrityError:
+        return False, "That Email / Login ID is already registered. Please log in instead."
+    finally:
+        conn.close()
+
+
+def authenticate_user(username: str, password: str, db_path: Path = DB_PATH):
+    """
+    Verify login credentials.
+    Returns display_name (str) if valid, else None.
+    """
+    key = (username or "").strip().lower()
+    if not key or not password:
+        return None
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT display_name, password_hash FROM auth_users WHERE username = ?",
+        (key,),
+    )
+    row = cur.fetchone()
+    conn.close()
+    if row is None:
+        return None
+    display_name, stored_hash = row
+    return display_name if _verify_password(password, stored_hash) else None
+
+
+def update_display_name(login_id: str, new_display_name: str, db_path: Path = DB_PATH) -> bool:
+    """Update a logged-in user's shown display name without changing their login ID."""
+    key = (login_id or "").strip().lower()
+    shown = (new_display_name or "").strip()
+    if not key or key == "guest" or len(shown) < 2:
+        return False
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute(
+        "UPDATE auth_users SET display_name = ? WHERE username = ?",
+        (shown, key),
+    )
+    updated = cur.rowcount > 0
+    if updated:
+        cur.execute(
+            "UPDATE auth_sessions SET display_name = ? WHERE username = ?",
+            (shown, key),
+        )
+    conn.commit()
+    conn.close()
+    return updated
+
+
+def _hash_token(raw_token: str) -> str:
+    return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+
+def create_session_token(
+    login_id: str, display_name: str = None, ttl_days: int = 7, db_path: Path = DB_PATH
+) -> str:
+    """Create an opaque random login session token and store its SHA-256 hash."""
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = _hash_token(raw_token)
+    key = login_id.strip().lower()
+    shown = (display_name or login_id).strip()
+    expires_at = (datetime.datetime.now() + datetime.timedelta(days=ttl_days)).isoformat()
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute(
+        "DELETE FROM auth_sessions WHERE expires_at < ?",
+        (datetime.datetime.now().isoformat(),),
+    )
+    cur.execute(
+        "INSERT INTO auth_sessions (token_hash, username, display_name, expires_at) VALUES (?, ?, ?, ?)",
+        (token_hash, key, shown, expires_at),
+    )
+    conn.commit()
+    conn.close()
+    return raw_token
+
+
+def get_session_account(raw_token: str, db_path: Path = DB_PATH):
+    """Return (login_id, display_name) for a valid session token, else None."""
+    if not raw_token:
+        return None
+    token_hash = _hash_token(raw_token)
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT username, display_name, expires_at FROM auth_sessions WHERE token_hash = ?",
+        (token_hash,),
+    )
+    row = cur.fetchone()
+    if row is None:
+        conn.close()
+        return None
+    login_id, display_name, expires_at = row
+    try:
+        expired = datetime.datetime.fromisoformat(expires_at) < datetime.datetime.now()
+    except ValueError:
+        expired = True
+    if expired:
+        cur.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,))
+        conn.commit()
+        conn.close()
+        return None
+    conn.close()
+    return login_id, display_name
+
+
+def get_session_user(raw_token: str, db_path: Path = DB_PATH):
+    """Look up a valid (unexpired) session token and return display_name or None."""
+    acct = get_session_account(raw_token, db_path=db_path)
+    return acct[1] if acct else None
+
+
+def delete_session_token(raw_token: str, db_path: Path = DB_PATH) -> None:
+    """Invalidate a session token on logout."""
+    if not raw_token:
+        return
+    token_hash = _hash_token(raw_token)
+    conn = sqlite3.connect(db_path)
+    cur = conn.cursor()
+    cur.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,))
+    conn.commit()
+    conn.close()
 
 
 if __name__ == "__main__":

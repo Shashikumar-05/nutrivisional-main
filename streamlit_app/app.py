@@ -34,7 +34,9 @@ from configs.config import (
 )
 from src.database import (
     build_database, get_nutrition, log_meal,
-    get_daily_intake, get_meal_history, save_user, get_user,
+    get_daily_intake, get_meal_history, get_meals_for_date, delete_meal_log,
+    save_user, get_user, register_user, authenticate_user, update_display_name,
+    create_session_token, get_session_account, delete_session_token,
     FOOD101_CLASSES, FOOD_NUTRITION
 )
 
@@ -72,9 +74,23 @@ st.markdown(f"""
   @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap');
   html, body, [class*="css"] {{ font-family: 'Inter', sans-serif; }}
 
-  /* Hide default header */
+  /* Hide menu/toolbar chrome while keeping the sidebar expand button visible */
   #MainMenu {{visibility: hidden;}}
-  header {{visibility: hidden;}}
+  [data-testid="stDecoration"] {{display: none;}}
+  [data-testid="stToolbar"] {{visibility: hidden;}}
+  header[data-testid="stHeader"] {{
+    background: transparent;
+  }}
+  [data-testid="collapsedControl"],
+  [data-testid="stExpandSidebarButton"] {{
+    visibility: visible !important;
+    display: flex !important;
+  }}
+
+  /* Keep navigation sidebar open on desktop */
+  [data-testid="stSidebarCollapseButton"] {{
+    display: none !important;
+  }}
 
   /* Sidebar */
   [data-testid="stSidebar"] {{
@@ -88,6 +104,39 @@ st.markdown(f"""
     background: rgba(255,255,255,0.08);
     border: 1px solid rgba(255,255,255,0.15);
     color: white;
+  }}
+  [data-testid="stSidebar"] .stButton > button {{
+    justify-content: flex-start;
+    text-align: left;
+    border-radius: 10px;
+    padding: 0.55rem 0.9rem;
+    font-weight: 500;
+    border: 1px solid rgba(255,255,255,0.10);
+    background: rgba(255,255,255,0.06);
+    color: #e2e8f0;
+    margin-bottom: 2px;
+  }}
+  [data-testid="stSidebar"] .stButton > button:hover {{
+    background: rgba(255,255,255,0.14);
+    border-color: rgba(255,255,255,0.28);
+    color: white;
+  }}
+  [data-testid="stSidebar"] .stButton > button[kind="primary"] {{
+    background: {PRIMARY_COLOR};
+    border-color: {PRIMARY_COLOR};
+    color: white;
+    font-weight: 600;
+  }}
+  .sidebar-welcome {{
+    background: rgba(255,255,255,0.10);
+    border: 1px solid rgba(255,255,255,0.16);
+    border-radius: 10px;
+    padding: 8px 12px;
+    margin-bottom: 8px;
+    color: #f8fafc;
+    font-size: 0.92rem;
+    font-weight: 600;
+    text-align: left;
   }}
 
   /* Metric cards */
@@ -214,7 +263,7 @@ st.markdown(f"""
   .section-title {{
     font-size: 1.1rem;
     font-weight: 700;
-    color: #1e293b;
+    color: inherit;
     margin: 20px 0 10px;
     padding-bottom: 6px;
     border-bottom: 2px solid #e2e8f0;
@@ -239,16 +288,66 @@ def init_session():
     verified_classes, _ = load_class_mapping(LOGS_DIR / "class_to_idx.json")
     defaults = {
         "username":       "guest",
+        "display_name":   "guest",
         "logged_in":      False,
         "user_profile":   {},
         "last_result":    None,
         "predictor":      None,
         "detector":       None,
         "class_names":    verified_classes,
+        "current_page":   "🏠 Home",
     }
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
+
+    # Restore login session across browser tab refreshes via opaque token
+    if not st.session_state["logged_in"]:
+        token = st.query_params.get("session")
+        if isinstance(token, list):
+            token = token[0] if token else None
+        if token:
+            acct = get_session_account(token)
+            if acct:
+                login_id, shown_name = acct
+                st.session_state["logged_in"] = True
+                st.session_state["username"] = login_id
+                st.session_state["display_name"] = shown_name
+            else:
+                try:
+                    del st.query_params["session"]
+                except Exception:
+                    pass
+
+
+def _start_login_session(login_id: str, display_name: str = None):
+    """Persist an opaque session token so page refresh stays logged in."""
+    key = login_id.strip().lower()
+    shown = (display_name or login_id).strip()
+    token = create_session_token(key, shown)
+    st.query_params["session"] = token
+    st.session_state["logged_in"] = True
+    st.session_state["username"] = key
+    st.session_state["display_name"] = shown
+    st.session_state["current_page"] = "🏠 Home"
+
+
+def _end_login_session():
+    """Revoke session token and return to the login page."""
+    token = st.query_params.get("session")
+    if isinstance(token, list):
+        token = token[0] if token else None
+    if token:
+        delete_session_token(token)
+        try:
+            del st.query_params["session"]
+        except Exception:
+            pass
+    st.session_state["logged_in"] = False
+    st.session_state["username"] = "guest"
+    st.session_state["display_name"] = "guest"
+    st.session_state["current_page"] = "🏠 Home"
+    st.session_state["last_result"] = None
 
 
 def _get_user_rda(user: Optional[Dict]) -> Dict:
@@ -367,33 +466,55 @@ def bmi_gauge(bmi: float, category: str, color: str) -> go.Figure:
 # ─── Sidebar ──────────────────────────────────────────────────────────────────
 def render_sidebar() -> str:
     with st.sidebar:
+        username = st.session_state["username"]
+        display_name = st.session_state.get("display_name", username)
+        if username and username != "guest":
+            safe_name = html_escape(display_name)
+            st.markdown(
+                f'<div class="sidebar-welcome">Welcome, {safe_name}! 👋</div>',
+                unsafe_allow_html=True,
+            )
+
         st.markdown(f"""
-        <div style="text-align:center;padding:20px 0 10px;">
+        <div style="text-align:center;padding:12px 0 10px;">
           <div style="font-size:3rem;">{APP_ICON}</div>
           <div style="font-size:1.2rem;font-weight:700;color:white;">{APP_TITLE}</div>
           <div style="font-size:0.75rem;color:#94a3b8;margin-top:4px;">AI Nutritional Analysis</div>
         </div>
-        <hr style="border-color:rgba(255,255,255,0.1);margin:10px 0 20px;">
+        <hr style="border-color:rgba(255,255,255,0.1);margin:10px 0 16px;">
         """, unsafe_allow_html=True)
 
-        page = st.selectbox(
-            "Navigate",
-            ["🏠 Home", "📸 Analyse Meal", "📊 Daily Tracker",
-             "👤 My Profile", "ℹ️  About"],
-            label_visibility="collapsed",
-        )
+        nav_pages = [
+            "🏠 Home",
+            "📸 Analyse Meal",
+            "📊 Daily Tracker",
+            "👤 My Profile",
+            "ℹ️  About",
+        ]
         # "📈 Model Insights"
+        for nav_page in nav_pages:
+            is_active = st.session_state.get("current_page", "🏠 Home") == nav_page
+            if st.button(
+                nav_page,
+                key=f"nav_{nav_page}",
+                type="primary" if is_active else "secondary",
+                use_container_width=True,
+            ):
+                st.session_state["current_page"] = nav_page
+                st.rerun()
+
+        page = st.session_state.get("current_page", "🏠 Home")
+
         # Quick stats in sidebar
-        if st.session_state["username"] != "guest":
+        if username and username != "guest":
             st.markdown("---")
             today = datetime.date.today().isoformat()
-            intake = get_daily_intake(st.session_state["username"], today)
-            rda_cal = _get_user_rda(get_user(st.session_state["username"]))["calories"]
+            intake = get_daily_intake(username, today)
+            rda_cal = _get_user_rda(get_user(username))["calories"]
             pct = int(intake["calories"] / rda_cal * 100) if rda_cal > 0 else 0
-            safe_name = html_escape(st.session_state["username"])
             st.markdown(f"""
             <div style="color:#94a3b8;font-size:0.75rem;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:6px;">
-              👤 {safe_name} · Today's Progress
+              Today's Progress
             </div>
             <div style="color:white;font-size:1.5rem;font-weight:700;">{intake['calories']:.0f}
               <span style="font-size:0.9rem;font-weight:400;color:#94a3b8;">/ {rda_cal} kcal</span>
@@ -405,6 +526,11 @@ def render_sidebar() -> str:
             """, unsafe_allow_html=True)
 
         st.markdown("---")
+        logout_label = "🚪 Logout" if username != "guest" else "🔐 Sign In"
+        if st.button(logout_label, key="sidebar_logout_btn", use_container_width=True):
+            _end_login_session()
+            st.rerun()
+
         st.markdown('<div style="color:#475569;font-size:0.7rem;text-align:center;">NutriVision AI v1.0<br>Real-Time Nutritional Analysis</div>',
                     unsafe_allow_html=True)
 
@@ -412,12 +538,77 @@ def render_sidebar() -> str:
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# LOGIN / SIGN UP PAGE
+# ══════════════════════════════════════════════════════════════════════════════
+def page_login():
+    st.markdown("""
+    <style>
+      [data-testid="stSidebar"] { display: none; }
+      [data-testid="collapsedControl"],
+      [data-testid="stExpandSidebarButton"] { display: none !important; }
+    </style>
+    """, unsafe_allow_html=True)
+
+    _, center, _ = st.columns([1, 1.6, 1])
+    with center:
+        st.markdown(f"""
+        <div class="app-header" style="text-align:center;margin-top:24px;">
+          <h1>{APP_ICON} {APP_TITLE}</h1>
+          <p>{APP_SUBTITLE}</p>
+        </div>
+        """, unsafe_allow_html=True)
+
+        tab_login, tab_signup = st.tabs(["🔐 Login", "📝 Create Account"])
+
+        with tab_login:
+            with st.form("login_form"):
+                login_user = st.text_input("Email / Login ID", placeholder="you@example.com or login ID")
+                login_pass = st.text_input("Password", type="password", placeholder="Enter your NutriVision password")
+                login_submit = st.form_submit_button("Login", type="primary", use_container_width=True)
+
+            if login_submit:
+                display_name = authenticate_user(login_user, login_pass)
+                if display_name:
+                    _start_login_session(login_user.strip().lower(), display_name)
+                    st.rerun()
+                else:
+                    st.error("Invalid Login ID or password.")
+
+        with tab_signup:
+            with st.form("signup_form"):
+                new_login_id = st.text_input("Email / Login ID", placeholder="Used for login only (e.g. you@example.com)")
+                new_display_name = st.text_input("Display Name", placeholder="Name shown after login (e.g. Shashi)")
+                new_pass = st.text_input("App Password", type="password", placeholder="Create a separate password (min 6 chars)")
+                confirm_pass = st.text_input("Confirm Password", type="password", placeholder="Re-enter your password")
+                signup_submit = st.form_submit_button("Create Account", type="primary", use_container_width=True)
+
+            if signup_submit:
+                if new_pass != confirm_pass:
+                    st.error("Passwords do not match.")
+                else:
+                    ok, msg = register_user(new_login_id, new_pass, display_name=new_display_name)
+                    if ok:
+                        _start_login_session(new_login_id.strip().lower(), msg)
+                        st.success(f"Account created! Welcome, {msg}!")
+                        st.rerun()
+                    else:
+                        st.error(msg)
+
+        st.markdown("---")
+        if st.button("Continue as Guest", use_container_width=True, key="guest_continue_btn"):
+            _start_login_session("guest")
+            st.rerun()
+        st.caption("ℹ️ Accounts are stored in the local SQLite database. On free Streamlit Cloud, data resets when the server sleeps/restarts.")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # PAGE 1 — HOME
 # ══════════════════════════════════════════════════════════════════════════════
 def page_home():
     username = st.session_state["username"]
+    display_name = st.session_state.get("display_name", username)
     greeting_html = (
-        f'<p style="margin-top:10px;font-weight:600;opacity:1;">Welcome, {html_escape(username)}! 👋</p>'
+        f'<p style="margin-top:10px;font-weight:600;opacity:1;">Welcome, {html_escape(display_name)}! 👋</p>'
         if username and username != "guest"
         else ""
     )
@@ -714,6 +905,42 @@ def page_analyse_meal():
                   {recs.get('summary','')}
                 </div>""", unsafe_allow_html=True)
 
+    # ── Persistent list of all foods eaten/logged today ───────────────────
+    st.markdown("---")
+    st.markdown('<div class="section-title">🍽️ Foods You Ate Today</div>', unsafe_allow_html=True)
+    username = st.session_state["username"]
+    today = datetime.date.today().isoformat()
+    todays_meals = get_meals_for_date(username, today)
+    if todays_meals.empty:
+        st.info("No foods logged yet today. Upload a photo, use the camera, or add one manually — click **Log This Meal** to keep it listed here.")
+    else:
+        totals = get_daily_intake(username, today)
+        tc1, tc2, tc3, tc4, tc5 = st.columns(5)
+        tc1.metric("Items Eaten", f"{len(todays_meals)}")
+        tc2.metric("🔥 Calories", f"{totals['calories']:.0f} kcal")
+        tc3.metric("💪 Protein", f"{totals['protein']:.1f}g")
+        tc4.metric("🍞 Carbs", f"{totals['carbohydrates']:.1f}g")
+        tc5.metric("🥑 Fat", f"{totals['fat']:.1f}g")
+
+        for _, row in todays_meals.iterrows():
+            food_title = html_escape(str(row["food_name"]).replace("_", " ").title())
+            meal_time = str(row["time"])[:5] if row["time"] else ""
+            row_col, del_col = st.columns([10, 1])
+            with row_col:
+                st.markdown(f"""
+                <div class="food-card" style="padding:12px 16px;">
+                  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;">
+                    <div class="food-title">🍽️ {food_title} <span style="color:#64748b;font-size:0.82rem;font-weight:400;">({row['portion_g']:.0f}g · {meal_time})</span></div>
+                    <div style="font-size:0.85rem;color:#334155;">
+                      <b>{row['calories']:.0f} kcal</b> · P {row['protein']:.1f}g · C {row['carbohydrates']:.1f}g · F {row['fat']:.1f}g
+                    </div>
+                  </div>
+                </div>""", unsafe_allow_html=True)
+            with del_col:
+                if st.button("🗑️", key=f"del_meal_{int(row['id'])}", help="Remove this item"):
+                    delete_meal_log(int(row["id"]), username)
+                    st.rerun()
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 # PAGE 3 — DAILY TRACKER
@@ -800,15 +1027,25 @@ def page_my_profile():
                 unsafe_allow_html=True)
 
     username = st.session_state["username"]
+    display_name = st.session_state.get("display_name", username)
     existing = get_user(username) or {}
 
     with st.form("profile_form"):
-        name_input = st.text_input(
-            "👤 Your Name / Username",
-            value="" if username == "guest" else username,
-            placeholder="Enter your name",
-            key="profile_username_input",
-        )
+        if username != "guest":
+            name_input = st.text_input(
+                "👤 Display Name (shown after login)",
+                value=display_name,
+                placeholder="Enter your name",
+                key="profile_username_input",
+            )
+            st.caption(f"Login ID: `{username}` (private — used only to sign in)")
+        else:
+            name_input = st.text_input(
+                "👤 Your Name / Username",
+                value="",
+                placeholder="Enter your name",
+                key="profile_username_input",
+            )
         c1, c2 = st.columns(2)
         with c1:
             weight = st.number_input("⚖️ Weight (kg)",   min_value=20.0,  max_value=300.0,
@@ -845,8 +1082,16 @@ def page_my_profile():
         clean_name = name_input.strip()
         if not clean_name:
             st.warning("Please enter your name before saving your profile.")
+        elif username != "guest":
+            update_display_name(username, clean_name)
+            st.session_state["display_name"] = clean_name
+            save_user(username, weight, height, age, gender.lower(),
+                      activity.lower(), goal.lower())
+            st.success(f"✅ Profile saved for {clean_name}!")
+            st.rerun()
         else:
             st.session_state["username"] = clean_name
+            st.session_state["display_name"] = clean_name
             save_user(clean_name, weight, height, age, gender.lower(),
                       activity.lower(), goal.lower())
             st.success(f"✅ Profile saved for {clean_name}!")
@@ -1215,8 +1460,12 @@ def _show_placeholder_eval():
 
 # ─── Router ───────────────────────────────────────────────────────────────────
 def main():
-    init_session()
     ensure_db()
+    init_session()
+
+    if not st.session_state["logged_in"]:
+        page_login()
+        return
 
     page = render_sidebar()
 
