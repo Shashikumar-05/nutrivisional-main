@@ -1,0 +1,37 @@
+# Python virtual environment & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Local audit backups
+_audit_backup_*/
+
+# Datasets & local runtime database
+data/raw/
+data/processed/
+data/*.sqlite
+data/*.sqlite-journal
+data/*.db
+
+# Auto-downloaded YOLO weights & training checkpoints
+yolov8n.pt
+models/checkpoints/
+
+# Logs
+*.log
+
+# Environment & secrets
+.env
+.env.*
+.streamlit/secrets.toml
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
